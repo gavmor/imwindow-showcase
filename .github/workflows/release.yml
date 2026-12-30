@@ -1,0 +1,86 @@
+name: release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}-${{ github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    uses: gavmor/cljn-cosmo/.github/workflows/build-app.yml@main
+    with:
+      artifact-name: imwindow-showcase-ape
+      test-command: |
+        "$JANK_BIN" -I "$KIT_DIR/cpp" --module-path src:test:$KIT_DIR/src run-main showcase.state-test
+        ./target/imwindow-showcase-cli.com checks
+        "$JANK_BIN" -I "$KIT_DIR/cpp" --module-path src:test:$KIT_DIR/src run-main showcase.gui-acceptance-test
+
+  smoke-linux:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: imwindow-showcase-ape, path: target }
+      - name: Install GUI smoke deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb libx11-6 libxi6 libxcursor1 libgl1
+      - name: Smoke test
+        run: |
+          chmod +x target/imwindow-showcase.com target/imwindow-showcase-cli.com
+          ./target/imwindow-showcase-cli.com checks | tee /tmp/c.out
+          grep -q "checks passed" /tmp/c.out
+          ./target/imwindow-showcase-cli.com list | tee /tmp/l.out
+          grep -q "mosaic" /tmp/l.out
+          JANK_GUI_FRAMES=60 timeout 120 xvfb-run -a -s "-screen 0 1280x800x24" ./target/imwindow-showcase.com | tee /tmp/gui.out
+          grep -qE "gui: [0-9]+ frames" /tmp/gui.out
+          head -c 6 target/imwindow-showcase.com | grep -q MZqFpD
+
+  smoke-macos:
+    needs: build
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: imwindow-showcase-ape, path: target }
+      - name: macOS smoke
+        run: |
+          chmod +x target/imwindow-showcase.com target/imwindow-showcase-cli.com
+          sh -c './target/imwindow-showcase-cli.com checks' | grep -q "checks passed"
+          JANK_GUI_FRAMES=60 perl -e 'alarm 120; exec @ARGV' sh -c ./target/imwindow-showcase.com | tee /tmp/gui.out
+          grep -qE "gui: [0-9]+ frames" /tmp/gui.out
+
+  smoke-windows:
+    needs: build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: imwindow-showcase-ape, path: target }
+      - name: Mesa llvmpipe
+        shell: pwsh
+        run: |
+          Invoke-WebRequest https://github.com/pal1000/mesa-dist-win/releases/download/24.3.4/mesa3d-24.3.4-release-msvc.7z -OutFile mesa.7z
+          7z x mesa.7z -omesa | Out-Null
+          Copy-Item mesa\x64\*.dll target\
+      - name: Windows smoke
+        shell: pwsh
+        run: |
+          $q = & .\target\imwindow-showcase-cli.com checks
+          $q
+          if (($q -join "`n") -notmatch "checks passed") { throw "checks failed" }
+          $env:JANK_GUI_FRAMES = "60"
+          $env:GALLIUM_DRIVER = "llvmpipe"
+          $p = Start-Process -FilePath .\target\imwindow-showcase.com -PassThru -NoNewWindow -RedirectStandardOutput gui.out
+          if (-not $p.WaitForExit(120000)) { $p.Kill(); throw "timed out" }
+          Get-Content gui.out
+          if ($p.ExitCode -ne 0) { throw "exit $($p.ExitCode)" }
+          if ((Get-Content gui.out -Raw) -notmatch "gui: [0-9]+ frames") { throw "no frame report" }

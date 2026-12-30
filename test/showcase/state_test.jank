@@ -1,0 +1,60 @@
+(ns showcase.state-test
+  (:require [clojure.test :refer [deftest is run-tests testing]]
+            [showcase.state :as state]))
+
+(deftest layout-presets-valid-test
+  (testing "every declared layout preset passes kit.imwindow-logic/validate-layout-spec"
+    (let [res (state/validate-all-presets)]
+      (is (= 4 (count res)))
+      (doseq [[k {:keys [valid? errors]}] res]
+        (is (true? valid?) (str "preset " k " errors: " (pr-str errors)))))))
+
+(deftest state-transitions-test
+  (testing "initial state and layout/theme/tab preset switches"
+    (let [s0 (state/initial-state)
+          s1 (state/select-layout s0 :mosaic)
+          s2 (state/select-tab-preset s1 :square)
+          s3 (state/select-theme s2 :dark)
+          s4 (state/toggle-draggers s3)
+          s5 (state/toggle-left-toolbar s4)]
+      (is (= :studio (:layout-id s0)))
+      (is (= :chrome (:tab-preset s0)))
+      (is (= :light (:theme-id s0)))
+      (is (= :mosaic (:layout-id s1)))
+      (is (= :mosaic (:pending-layout s1)))
+      (is (= :square (:tab-preset s2)))
+      (is (= 0.0 (get-in s2 [:config :tab-slop-width])))
+      (is (= :dark (:theme-id s3)))
+      (is (false? (get-in s4 [:config :visible-dragger?])))
+      (is (false? (:left-toolbar? s5)))
+      (is (>= (count (:events s5)) 5))))
+
+  (testing "dynamic note spawning, editing, renaming, and canvas strokes"
+    (let [s0 (state/initial-state)
+          [s1 nk title] (state/spawn-note s0)
+          s2 (state/update-note-body s1 nk "hello")
+          s3 (state/rename-panel s2 nk "Architecture Notes")
+          s4 (-> s3
+                 (state/begin-canvas-stroke 10.0 20.0)
+                 (state/append-canvas-point 40.0 50.0)
+                 (state/commit-canvas-stroke))
+          s5 (state/clear-canvas s4)]
+      (is (= :note-1 nk))
+      (is (= "Note #1" title))
+      (is (= "hello" (get-in s2 [:notes nk :body])))
+      (is (= "Architecture Notes" (state/panel-title s3 nk)))
+      (is (= 1 (count (get-in s4 [:canvas :strokes]))))
+      (is (= 2 (count (:points (first (get-in s4 [:canvas :strokes]))))))
+      (is (= 0 (count (get-in s5 [:canvas :strokes])))))))
+
+(deftest packed-rgb-test
+  (testing "packed RGB unpacks cleanly to [0..1] floats"
+    (let [[r g b] (state/packed-rgb->floats 0xFF8000)]
+      (is (> r 0.99))
+      (is (< (abs (- g (/ 128.0 255.0))) 0.01))
+      (is (< b 0.01)))))
+
+(defn -main [& _]
+  (let [{:keys [fail error]} (run-tests 'showcase.state-test)]
+    (when (pos? (+ (or fail 0) (or error 0)))
+      (cpp/std.exit 1))))

@@ -1,0 +1,68 @@
+(ns showcase.cli
+  "Console CLI for imwindow-showcase: inspect presets, list panels, and run
+   pure layout/state self-checks."
+  (:require [clojure.string :as str]
+            [showcase.state :as state]))
+
+(defn- cmd-list []
+  (println "Layout presets:")
+  (doseq [k state/layout-order
+          :let [{:keys [label summary panels]} (get state/layout-presets k)]]
+    (println (str "  " (name k) " (" label ", " (count panels) " panels) — " summary)))
+  (println "\nBuilt-in panels:")
+  (doseq [{:keys [key title role]} state/builtin-panels]
+    (println (str "  " (name key) " — " title ": " role))))
+
+(defn- cmd-inspect [preset-name]
+  (let [k (keyword (or preset-name "studio"))]
+    (if-let [{:keys [label summary panels]} (get state/layout-presets k)]
+      (do
+        (println (str label " (" (name k) "): " summary))
+        (doseq [{:keys [key title dock dock-with ratio closable?]} panels]
+          (println (str "  - " title " [" (name key) "] dock=" (name dock)
+                        (when dock-with (str " with=" (name dock-with)))
+                        " ratio=" ratio
+                        (when-not closable? " (pinned)")))))
+      (do
+        (println (str "Unknown layout preset: " preset-name))
+        (cpp/std.exit 1)))))
+
+(defn- cmd-checks []
+  (let [validations (state/validate-all-presets)
+        bad (remove (fn [[_ {:keys [valid?]}]] valid?) validations)]
+    (if (seq bad)
+      (do
+        (doseq [[k {:keys [errors]}] bad]
+          (println (str "FAIL preset " (name k) ": " (str/join "; " errors))))
+        (cpp/std.exit 1))
+      (let [s0 (state/initial-state)
+            s1 (-> s0
+                   (state/select-layout :mosaic)
+                   (state/select-tab-preset :square)
+                   (state/select-theme :dark)
+                   (state/toggle-draggers))
+            [s2 nk _] (state/spawn-note s1)
+            s3 (-> s2
+                   (state/begin-canvas-stroke 10.0 10.0)
+                   (state/append-canvas-point 45.0 28.0)
+                   (state/commit-canvas-stroke))]
+        (when-not (and (= :mosaic (:layout-id s3))
+                       (= :square (:tab-preset s3))
+                       (= :dark (:theme-id s3))
+                       (= :note-1 nk)
+                       (= 1 (count (get-in s3 [:canvas :strokes]))))
+          (println "FAIL state transition check")
+          (cpp/std.exit 1))
+        (println (str "checks passed (" (count validations) " layout presets, "
+                      (count state/builtin-panels) " panels, "
+                      (count state/themes) " themes)"))))))
+
+(defn -main [& args]
+  (let [cmd (or (first args) "list")]
+    (case cmd
+      "list"    (cmd-list)
+      "inspect" (cmd-inspect (second args))
+      "checks"  (cmd-checks)
+      (do
+        (println "Usage: imwindow-showcase-cli [list | inspect <preset> | checks]")
+        (cpp/std.exit 1)))))

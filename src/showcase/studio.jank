@@ -1,0 +1,577 @@
+(ns showcase.studio
+  "ImWindow Showcase GUI studio: demonstrates dockable/splittable/tabbed
+   ImwWindow panels, drag-and-drop tab docking, Chrome/Square/Default tab
+   geometry presets, live Style Editor, menus, top & left toolbars, status bar,
+   dynamic closable tabs, and an interactive canvas inside a docked pane."
+  (:include "plot_bridge.hpp")
+  (:require [clojure.string :as str]
+            [kit.imgui :as g]
+            [kit.imwindow :as imw]
+            [showcase.state :as state])
+  (:refer-global :rename {ui.set_palette            raw-set-palette
+                          ui.color_edit             raw-color-edit
+                          ui.elapsed_seconds        raw-elapsed-seconds
+                          ui.request_quit           raw-request-quit
+                          ui.content_avail_x        raw-avail-x
+                          ui.content_avail_y        raw-avail-y
+                          ui.cursor_screen_x        raw-cursor-x
+                          ui.cursor_screen_y        raw-cursor-y
+                          ui.mouse_x                raw-mouse-x
+                          ui.mouse_y                raw-mouse-y
+                          ui.mouse_down             raw-mouse-down
+                          ui.invisible_button       raw-invisible-button
+                          ui.item_hovered           raw-item-hovered
+                          ui.item_active            raw-item-active
+                          ui.add_line_screen        raw-add-line
+                          ui.add_rect_screen        raw-add-rect
+                          ui.add_circle_filled_screen raw-add-circle
+                          ui.text_wrapped           raw-text-wrapped}))
+
+(def ^:private app-state (atom nil))
+(def ^:private booted? (atom false))
+
+(defn- accent-rgb []
+  (:accent (get state/themes (:theme-id @app-state) (:light state/themes))))
+
+(defn- apply-theme-and-config! [s]
+  (let [{:keys [dark? bg surface accent text]} (get state/themes (:theme-id s) (:light state/themes))]
+    (raw-set-palette (boolean dark?)
+                     (double (nth bg 0)) (double (nth bg 1)) (double (nth bg 2))
+                     (double (nth surface 0)) (double (nth surface 1)) (double (nth surface 2))
+                     (double (nth accent 0)) (double (nth accent 1)) (double (nth accent 2))
+                     (double (nth text 0)) (double (nth text 1)) (double (nth text 2))))
+  (imw/set-config! (:config s)))
+
+(defn- sync-left-toolbar! [s]
+  (if (:left-toolbar? s)
+    (imw/ensure-toolbar! :tb/left :left 0)
+    (imw/remove-toolbar! :tb/left)))
+
+(defn- build-layout-panels! [layout-id]
+  (let [s @app-state
+        spec (get-in state/layout-presets [layout-id :panels])]
+    (imw/apply-layout!
+      (mapv (fn [entry]
+              (let [k (:key entry)]
+                (assoc entry
+                       :title (state/panel-title s k)
+                       :closable? (get-in s [:panel-closable k] (:closable? entry true))
+                       :filling? (get-in s [:panel-filling k] false))))
+            spec))
+    ;; Re-open any live dynamic note tabs into the center workspace if present
+    (doseq [nk (:note-order s)]
+      (when (contains? (:notes s) nk)
+        (imw/ensure-panel! nk (state/panel-title s nk) {:closable? true})
+        (imw/dock! nk :center 0.5 false)))))
+
+(defn- request-layout! [layout-id]
+  (swap! app-state state/select-layout layout-id)
+  (imw/destroy-all-panels!))
+
+(defn- switch-tab-preset! [preset-kw]
+  (let [s' (swap! app-state state/select-tab-preset preset-kw)]
+    (imw/set-config! (:config s'))))
+
+(defn- switch-theme! [theme-id]
+  (let [s' (swap! app-state state/select-theme theme-id)]
+    (apply-theme-and-config! s')))
+
+(defn- open-or-focus-panel! [k]
+  (let [s @app-state]
+    (when-not (imw/panel-open? k)
+      (imw/ensure-panel! k (state/panel-title s k)
+                         {:closable? (get-in s [:panel-closable k] true)
+                          :filling? (get-in s [:panel-filling k] false)})
+      (imw/dock! k :center 0.5 true)
+      (swap! app-state state/log-event (str "Re-opened panel " (state/panel-title s k))))
+    (imw/focus-panel! k)
+    (swap! app-state state/select-panel k)))
+
+(defn- toggle-panel! [k]
+  (if (imw/panel-open? k)
+    (when (get-in @app-state [:panel-closable k] true)
+      (imw/destroy-panel! k)
+      (swap! app-state state/log-event (str "Closed panel " (state/panel-title @app-state k))))
+    (open-or-focus-panel! k)))
+
+(defn- spawn-dynamic-note! []
+  (let [res (atom nil)]
+    (swap! app-state
+           (fn [s]
+             (let [[s' nk title] (state/spawn-note s)]
+               (reset! res [nk title])
+               s')))
+    (let [[nk title] @res]
+      (imw/ensure-panel! nk title {:closable? true})
+      (if (imw/panel-open? :overview)
+        (imw/dock-with! nk :overview :center 0.5 true)
+        (imw/dock! nk :center 0.5 true))
+      (imw/focus-panel! nk))))
+
+(defn- ensure-booted! []
+  (when-not @booted?
+    (let [s (state/initial-state)]
+      (reset! app-state s)
+      (imw/init! "ImWindow Showcase")
+      (apply-theme-and-config! s)
+      (imw/ensure-menu! :menu/file 0)
+      (imw/ensure-menu! :menu/view 1)
+      (imw/ensure-menu! :menu/layouts 2)
+      (imw/ensure-menu! :menu/theme 3)
+      (imw/ensure-toolbar! :tb/top :top 0)
+      (sync-left-toolbar! s)
+      (imw/ensure-status-bar! :sb/layout 0)
+      (imw/ensure-status-bar! :sb/style 1)
+      (imw/ensure-status-bar! :sb/status 2)
+      (build-layout-panels! (:layout-id s))
+      (reset! booted? true))))
+
+;; ---------- Menus ----------
+
+(defn- draw-file-menu! []
+  (imw/with-menu! "File"
+    (fn []
+      (when (imw/menu-item! "New Note Tab" {:shortcut "Ctrl+N"})
+        (spawn-dynamic-note!))
+      (when (imw/menu-item! "Reset Current Layout")
+        (request-layout! (:layout-id @app-state)))
+      (g/separator!)
+      (when (imw/menu-item! "Quit" {:shortcut "Ctrl+Q"})
+        (raw-request-quit)))))
+
+(defn- draw-view-menu! []
+  (imw/with-menu! "View"
+    (fn []
+      (let [s @app-state]
+        (doseq [{:keys [key closable?]} state/builtin-panels]
+          (let [open? (imw/panel-open? key)]
+            (when (imw/menu-item! (state/panel-title s key)
+                                  {:selected? open?
+                                   :enabled? (or (not open?) closable?)})
+              (toggle-panel! key))))
+        (g/separator!)
+        (when (imw/menu-item! "Left Vertical Toolbar" {:selected? (:left-toolbar? s)})
+          (let [s' (swap! app-state state/toggle-left-toolbar)]
+            (sync-left-toolbar! s')))
+        (when (imw/menu-item! "Visible Split Draggers"
+                              {:selected? (get-in s [:config :visible-dragger?])})
+          (let [s' (swap! app-state state/toggle-draggers)]
+            (imw/set-config! (:config s'))))))))
+
+(defn- draw-layouts-menu! []
+  (imw/with-menu! "Layouts"
+    (fn []
+      (let [cur (:layout-id @app-state)]
+        (doseq [lid state/layout-order
+                :let [{:keys [label]} (get state/layout-presets lid)]]
+          (when (imw/menu-item! label {:selected? (= cur lid)})
+            (request-layout! lid)))))))
+
+(defn- draw-theme-menu! []
+  (imw/with-menu! "Theme"
+    (fn []
+      (let [s @app-state]
+        (doseq [tid state/theme-order
+                :let [{:keys [label]} (get state/themes tid)]]
+          (when (imw/menu-item! label {:selected? (= (:theme-id s) tid)})
+            (switch-theme! tid)))
+        (g/separator!)
+        (doseq [[pk lbl] [[:default "Tabs: Default"]
+                          [:chrome  "Tabs: Chrome"]
+                          [:square  "Tabs: Square"]]]
+          (when (imw/menu-item! lbl {:selected? (= (:tab-preset s) pk)})
+            (switch-tab-preset! pk)))))))
+
+;; ---------- Toolbars ----------
+
+(defn- draw-top-toolbar! []
+  (let [s @app-state]
+    (g/muted! "Layouts:")
+    (doseq [lid state/layout-order
+            :let [{:keys [label]} (get state/layout-presets lid)
+                  active? (= (:layout-id s) lid)]]
+      (g/same-line!)
+      (when (if active?
+              (g/primary-button! (str "Layout: " label))
+              (g/button! (str "Layout: " label)))
+        (request-layout! lid)))
+    (g/same-line!)
+    (g/muted! " | Tabs:")
+    (doseq [[pk lbl] [[:default "Default"] [:chrome "Chrome"] [:square "Square"]]
+            :let [active? (= (:tab-preset s) pk)]]
+      (g/same-line!)
+      (when (if active?
+              (g/primary-button! (str "Tab: " lbl))
+              (g/button! (str "Tab: " lbl)))
+        (switch-tab-preset! pk)))
+    (g/same-line!)
+    (g/muted! " |")
+    (g/same-line!)
+    (when (g/button! "+ New Note")
+      (spawn-dynamic-note!))
+    (g/same-line!)
+    (let [next-theme (case (:theme-id s) :light :slate :slate :dark :light)]
+      (when (g/button! (str "Theme: " (get-in state/themes [(:theme-id s) :label])))
+        (switch-theme! next-theme)))))
+
+(defn- draw-left-toolbar! []
+  (g/muted! "Jump")
+  (doseq [[k lbl tip] [[:overview     "Home" "Focus Overview"]
+                       [:style-editor "Styl" "Focus Tab & Style Editor"]
+                       [:canvas       "Draw" "Focus Interactive Canvas"]
+                       [:outliner     "Tree" "Focus Outliner"]
+                       [:inspector    "Insp" "Focus Inspector"]
+                       [:console      "Log " "Focus Event Console"]
+                       [:metrics      "Stat" "Focus Layout Metrics"]]]
+    (when (g/button! lbl {:id (str "left-tb-" (name k)) :width 48.0 :tooltip tip})
+      (open-or-focus-panel! k)))
+  (g/separator!)
+  (when (g/button! "+Tab" {:id "left-tb-note" :width 48.0 :tooltip "Open new dynamic note tab"})
+    (spawn-dynamic-note!)))
+
+;; ---------- Status Bar ----------
+
+(defn- draw-status-layout! []
+  (let [s @app-state
+        lbl (get-in state/layout-presets [(:layout-id s) :label])]
+    (g/text! (str "Layout: " lbl "  |  Open panels: " (imw/open-panel-count)))))
+
+(defn- draw-status-style! []
+  (let [s @app-state]
+    (g/text! (str "Tabs: " (name (:tab-preset s))
+                  "  |  Theme: " (get-in state/themes [(:theme-id s) :label])
+                  "  |  Draggers: " (if (get-in s [:config :visible-dragger?]) "On" "Off")))))
+
+(defn- draw-status-activity! []
+  (let [s @app-state
+        secs (int (raw-elapsed-seconds))]
+    (g/text! (str (:last-action s) " (" secs "s)"))))
+
+;; ---------- Panel Renderers ----------
+
+(defn- draw-overview-panel! []
+  (let [s @app-state
+        t (get state/themes (:theme-id s) (:light state/themes))
+        [tr tg tb] (:text t)]
+    (g/text! "ImWindow Workspace Showcase" (accent-rgb))
+    (g/muted! "Built on cljn-cosmo Kit 0.5.6 + forked gavmor/ImWindow over Dear ImGui 1.91.5")
+    (g/separator!)
+    (raw-text-wrapped tr tg tb
+                      (str "Every pane is a live ImWindow::ImwWindow docked inside a single "
+                           "Sokol / Dear ImGui viewport. Drag tabs to split or group, drag "
+                           "dividers to resize, or right-click a tab to dock/close."))
+    (g/separator! "Quick Workspace Actions")
+    (g/row!
+      (fn []
+        (when (g/primary-button! "Open Tab & Style Editor")
+          (open-or-focus-panel! :style-editor)))
+      (fn []
+        (when (g/button! "Open Interactive Canvas")
+          (open-or-focus-panel! :canvas)))
+      (fn []
+        (when (g/button! "Spawn Note Tab")
+          (spawn-dynamic-note!)))
+      (fn []
+        (when (g/button! "Toggle Split Draggers")
+          (let [s' (swap! app-state state/toggle-draggers)]
+            (imw/set-config! (:config s'))))))
+    (g/separator! "ImWindow Capabilities Demonstrated")
+    (g/text! "1. Dockable & splittable ImwContainer trees with 4 layout presets.")
+    (g/text! "2. Sloped Default, Chrome-shadowed, and Square tab geometries.")
+    (g/text! "3. ImwMenu bar, Top & Left ImwToolBars, and 3-column ImwStatusBar.")
+    (g/text! "4. Live Inspector for ImwWindow rect, focus, closable flag & title.")
+    (g/text! "5. Dynamic closable tabs (+ New Note) & docked Interactive Canvas.")
+    (g/separator! "Active Layout Summary")
+    (let [{:keys [label summary]} (get state/layout-presets (:layout-id s))]
+      (g/badge! label :accent)
+      (g/same-line!)
+      (raw-text-wrapped tr tg tb summary))))
+
+(defn- update-cfg! [patch log-msg]
+  (let [s' (swap! app-state
+                  (fn [s]
+                    (let [s1 (state/update-config s patch)]
+                      (if log-msg (state/log-event s1 log-msg) s1))))]
+    (imw/set-config! (:config s'))))
+
+(defn- draw-style-editor-panel! []
+  (let [s @app-state
+        cfg (:config s)]
+    (g/text! "ImWindow::Config Live Editor" (accent-rgb))
+    (g/muted! "Tweaks apply immediately to all docked containers, tabs, and splitters.")
+    (g/separator! "Tab Style Presets")
+    (g/row!
+      (fn [] (when (g/button! "Preset: Default") (switch-tab-preset! :default)))
+      (fn [] (when (g/button! "Preset: Chrome")  (switch-tab-preset! :chrome)))
+      (fn [] (when (g/button! "Preset: Square")  (switch-tab-preset! :square))))
+    (g/separator! "Tab Color Mode & Chrome")
+    (when-let [m (g/combo! "Tab color mode" (:tab-color-mode cfg)
+                           [{:id :title :label "Title"}
+                            {:id :background :label "Background"}
+                            {:id :custom :label "Custom"}]
+                           {:width 180.0})]
+      (update-cfg! {:tab-color-mode m} (str "Tab color mode -> " (name m))))
+    (when-some [v (g/toggle! "Visible split draggers" (:visible-dragger? cfg))]
+      (update-cfg! {:visible-dragger? v} (str "Visible draggers -> " v)))
+    (when-some [v (g/toggle! "Show tab border" (:show-tab-border? cfg))]
+      (update-cfg! {:show-tab-border? v} (str "Tab border -> " v)))
+    (when-some [v (g/toggle! "Show tab shadows" (:show-tab-shadows? cfg))]
+      (update-cfg! {:show-tab-shadows? v} (str "Tab shadows -> " v)))
+    (g/separator! "Tab Curve & Shadow Geometry")
+    (when-let [v (g/slider! "Tab overlap" (:tab-overlap cfg) 0.0 30.0 {:width 220.0})]
+      (update-cfg! {:tab-overlap v} nil))
+    (when-let [v (g/slider! "Tab slope width" (:tab-slop-width cfg) 0.0 50.0 {:width 220.0})]
+      (update-cfg! {:tab-slop-width v} nil))
+    (when-let [v (g/slider! "Slope P1 ratio" (:tab-slop-p1 cfg) 0.0 1.0 {:width 220.0})]
+      (update-cfg! {:tab-slop-p1 v} nil))
+    (when-let [v (g/slider! "Slope P2 ratio" (:tab-slop-p2 cfg) 0.0 1.0 {:width 220.0})]
+      (update-cfg! {:tab-slop-p2 v} nil))
+    (when-let [v (g/slider! "Shadow drop size" (:tab-shadow-drop cfg) 0.0 30.0 {:width 220.0})]
+      (update-cfg! {:tab-shadow-drop v} nil))
+    (when-let [v (g/slider! "Shadow alpha" (:tab-shadow-alpha cfg) 0.0 1.0 {:width 220.0})]
+      (update-cfg! {:tab-shadow-alpha v} nil))
+    (g/separator! "Splitter & Drag Docking")
+    (when-let [v (g/slider! "Separator size" (double (:separator-size cfg)) 2.0 16.0 {:width 220.0})]
+      (update-cfg! {:separator-size (int v)} nil))
+    (when-let [v (g/slider! "Drag margin ratio" (:drag-margin-ratio cfg) 0.05 0.45 {:width 220.0})]
+      (update-cfg! {:drag-margin-ratio v} nil))
+    (when-let [v (g/slider! "Drag margin size" (:drag-margin-size-ratio cfg) 0.1 0.5 {:width 220.0})]
+      (update-cfg! {:drag-margin-size-ratio v} nil))))
+
+(defn- draw-outliner-panel! []
+  (let [s @app-state
+        sel (:selected-panel s)
+        all-keys (into (mapv :key state/builtin-panels) (:note-order s))]
+    (g/text! "Workspace Panels" (accent-rgb))
+    (g/muted! "Click to focus or reopen.")
+    (g/separator!)
+    (doseq [k all-keys
+            :let [open? (imw/panel-open? k)
+                  foc?  (and open? (imw/panel-focused? k))
+                  title (state/panel-title s k)
+                  sel?  (= sel k)]]
+      (g/with-id! (name k)
+        (fn []
+          (when (if sel?
+                  (g/primary-button! (str (if open? "[*] " "[ ] ") title) {:width :fill})
+                  (g/button! (str (if open? "[*] " "[ ] ") title) {:width :fill}))
+            (open-or-focus-panel! k))
+          (when foc?
+            (g/muted! "   focused")))))
+    (g/separator! "Dock Selected Panel")
+    (g/muted! (str "Target: " (state/panel-title s sel)))
+    (g/row!
+      (fn [] (when (g/button! "Dock Left")
+               (open-or-focus-panel! sel)
+               (imw/dock! sel :left 0.25 true)
+               (swap! app-state state/log-event (str "Docked " (name sel) " left"))))
+      (fn [] (when (g/button! "Dock Right")
+               (open-or-focus-panel! sel)
+               (imw/dock! sel :right 0.28 true)
+               (swap! app-state state/log-event (str "Docked " (name sel) " right")))))
+    (g/row!
+      (fn [] (when (g/button! "Dock Top")
+               (open-or-focus-panel! sel)
+               (imw/dock! sel :top 0.30 true)
+               (swap! app-state state/log-event (str "Docked " (name sel) " top"))))
+      (fn [] (when (g/button! "Dock Bottom")
+               (open-or-focus-panel! sel)
+               (imw/dock! sel :bottom 0.28 true)
+               (swap! app-state state/log-event (str "Docked " (name sel) " bottom")))))))
+
+(defn- draw-inspector-panel! []
+  (let [s @app-state
+        k (:selected-panel s)
+        title (state/panel-title s k)
+        open? (imw/panel-open? k)
+        foc?  (and open? (imw/panel-focused? k))
+        rect  (imw/panel-rect k)
+        clos? (get-in s [:panel-closable k] true)
+        fill? (get-in s [:panel-filling k] false)]
+    (g/text! (str "Panel: " title) (accent-rgb))
+    (g/row!
+      (fn [] (g/badge! (if open? "OPEN" "CLOSED") (if open? :ok :muted)))
+      (fn [] (when foc? (g/badge! "FOCUSED" :accent))))
+    (g/separator! "Live ImwWindow Rect")
+    (if rect
+      (do
+        (g/text! (str "Position: " (int (:x rect)) ", " (int (:y rect))))
+        (g/text! (str "Size: " (int (:w rect)) " x " (int (:h rect)) " px")))
+      (g/muted! "Panel is currently closed."))
+    (g/separator! "Properties")
+    (when-let [t' (g/text-input! "Tab Title" title {:width 180.0 :commit-on-deactivate? true})]
+      (swap! app-state state/rename-panel k t')
+      (imw/set-panel-title! k t'))
+    (when-some [v (g/toggle! "Closable tab" clos? {:disabled (= k :overview)})]
+      (swap! app-state assoc-in [:panel-closable k] v)
+      (imw/set-panel-closable! k v))
+    (when-some [v (g/toggle! "Fill space (0 padding)" fill?)]
+      (swap! app-state assoc-in [:panel-filling k] v)
+      (imw/set-panel-filling! k v))
+    (g/separator! "Actions")
+    (g/row!
+      (fn [] (when (g/primary-button! "Focus Panel")
+               (open-or-focus-panel! k)))
+      (fn [] (when (g/button! (if open? "Close Panel" "Reopen Panel")
+                              {:disabled (and open? (not clos?))})
+               (toggle-panel! k))))))
+
+(defn- draw-canvas-panel! []
+  (let [s @app-state
+        {:keys [brush-rgb brush-size strokes active-stroke]} (:canvas s)
+        r0 (bit-and (bit-shift-right (int brush-rgb) 16) 0xFF)
+        g0 (bit-and (bit-shift-right (int brush-rgb) 8) 0xFF)
+        b0 (bit-and (int brush-rgb) 0xFF)]
+    (g/row!
+      (fn []
+        (let [packed (raw-color-edit "Brush color" (long r0) (long g0) (long b0))]
+          (when (not= packed (long brush-rgb))
+            (swap! app-state assoc-in [:canvas :brush-rgb] packed))))
+      (fn []
+        (when-let [sz (g/slider! "Brush" brush-size 1.0 16.0 {:width 120.0})]
+          (swap! app-state assoc-in [:canvas :brush-size] sz)))
+      (fn []
+        (when (g/button! "Clear Canvas")
+          (swap! app-state state/clear-canvas)))
+      (fn []
+        (g/muted! (str "Strokes: " (count strokes)))))
+    (g/separator!)
+    (let [ox (raw-cursor-x)
+          oy (raw-cursor-y)
+          w  (max 240.0 (- (raw-avail-x) 4.0))
+          h  (max 180.0 (- (raw-avail-y) 4.0))]
+      (raw-invisible-button "Sketch Canvas" w h)
+      (let [hov? (raw-item-hovered)
+            act? (raw-item-active)
+            mx   (raw-mouse-x)
+            my   (raw-mouse-y)
+            dn?  (raw-mouse-down 0)]
+        (raw-add-rect ox oy (+ ox w) (+ oy h) 0.45 0.50 0.58 0.85 1.5)
+        ;; Subtle 32px grid
+        (loop [gx 32.0]
+          (when (< gx w)
+            (raw-add-line (+ ox gx) oy (+ ox gx) (+ oy h) 0.5 0.5 0.55 0.14 1.0)
+            (recur (+ gx 32.0))))
+        (loop [gy 32.0]
+          (when (< gy h)
+            (raw-add-line ox (+ oy gy) (+ ox w) (+ oy gy) 0.5 0.5 0.55 0.14 1.0)
+            (recur (+ gy 32.0))))
+        ;; Pointer stroke capture in local canvas coords
+        (cond
+          (and (or act? hov?) dn? (>= mx 0.0) (>= my 0.0))
+          (let [lx (- mx ox)
+                ly (- my oy)]
+            (if active-stroke
+              (swap! app-state state/append-canvas-point lx ly)
+              (swap! app-state state/begin-canvas-stroke lx ly)))
+
+          (and active-stroke (not dn?))
+          (swap! app-state state/commit-canvas-stroke))
+        ;; Render committed + active strokes
+        (let [all-strokes (if active-stroke (conj strokes active-stroke) strokes)]
+          (doseq [{:keys [rgb size points]} all-strokes
+                  :let [[cr cg cb] (state/packed-rgb->floats rgb)
+                        n (count points)]]
+            (when (= n 1)
+              (let [[px py] (first points)]
+                (raw-add-circle (+ ox px) (+ oy py) (* 0.5 (double size)) cr cg cb 1.0)))
+            (loop [i 1]
+              (when (< i n)
+                (let [[x1 y1] (nth points (dec i))
+                      [x2 y2] (nth points i)]
+                  (raw-add-line (+ ox x1) (+ oy y1) (+ ox x2) (+ oy y2) cr cg cb 1.0 (double size)))
+                (recur (inc i))))))))))
+
+(defn- draw-console-panel! []
+  (let [s @app-state
+        flt (str/lower-case (or (:console-filter s) ""))]
+    (g/row!
+      (fn []
+        (when-let [f' (g/text-input! "Filter" (:console-filter s) {:width 200.0})]
+          (swap! app-state assoc :console-filter f')))
+      (fn []
+        (when (g/button! "Clear Log")
+          (swap! app-state state/clear-log)))
+      (fn []
+        (g/muted! (str (count (:events s)) " events"))))
+    (g/separator!)
+    (doseq [{:keys [seq msg]} (reverse (:events s))
+            :when (or (str/blank? flt)
+                      (str/includes? (str/lower-case msg) flt))]
+      (g/text! (str "#" seq "  " msg)))))
+
+(defn- draw-metrics-panel! []
+  (let [s @app-state
+        cfg (:config s)
+        all-keys (into (mapv :key state/builtin-panels) (:note-order s))]
+    (g/text! "Live Panel & ImWindow Metrics" (accent-rgb))
+    (g/muted! (str "Open tracked: " (imw/open-panel-count)
+                   " | Live ImwWindows: " (imw/live-window-count)
+                   " | Tab preset: " (name (:tab-preset s))
+                   " | Separator: " (:separator-size cfg) "px"))
+    (g/separator!)
+    (g/with-table! "metrics-table"
+      [{:label "Panel" :width 150.0}
+       {:label "Status" :width 80.0}
+       {:label "Position" :width 110.0}
+       {:label "Size" :width 110.0}]
+      (fn []
+        (doseq [k all-keys
+                :let [open? (imw/panel-open? k)
+                      rect  (imw/panel-rect k)]]
+          (g/table-next-row!)
+          (g/table-next-column!)
+          (g/text! (state/panel-title s k))
+          (g/table-next-column!)
+          (g/text! (cond
+                     (and open? (imw/panel-focused? k)) "Focused"
+                     open? "Open"
+                     :else "Closed"))
+          (g/table-next-column!)
+          (g/text! (if rect (str (int (:x rect)) ", " (int (:y rect))) "-"))
+          (g/table-next-column!)
+          (g/text! (if rect (str (int (:w rect)) " x " (int (:h rect))) "-")))))))
+
+(defn- draw-note-panel! [nk]
+  (let [note (get-in @app-state [:notes nk])]
+    (g/text! (str (:title note "Note") " (Dynamic ImwWindow Tab)") (accent-rgb))
+    (g/muted! "Middle-click or right-click this tab to close it; drag its tab to split/dock anywhere.")
+    (g/separator!)
+    (when-let [b' (g/text-input! "Note summary" (:body note "") {:id (str "note-in-" (name nk)) :width :fill})]
+      (swap! app-state state/update-note-body nk b'))
+    (g/separator!)
+    (when (g/button! "Close This Note" {:id (str "close-" (name nk))})
+      (imw/destroy-panel! nk)
+      (swap! app-state state/log-event (str "Closed " (:title note (name nk)))))))
+
+;; ---------- Main Frame Entry Point ----------
+
+(defn draw-frame! []
+  (ensure-booted!)
+  (let [s @app-state
+        note-renderers (into {}
+                             (map (fn [nk] [nk #(draw-note-panel! nk)]))
+                             (:note-order s))
+        renderers (merge {:menu/file    draw-file-menu!
+                          :menu/view    draw-view-menu!
+                          :menu/layouts draw-layouts-menu!
+                          :menu/theme   draw-theme-menu!
+                          :tb/top       draw-top-toolbar!
+                          :tb/left      draw-left-toolbar!
+                          :sb/layout    draw-status-layout!
+                          :sb/style     draw-status-style!
+                          :sb/status    draw-status-activity!
+                          :overview     draw-overview-panel!
+                          :style-editor draw-style-editor-panel!
+                          :canvas       draw-canvas-panel!
+                          :outliner     draw-outliner-panel!
+                          :inspector    draw-inspector-panel!
+                          :console      draw-console-panel!
+                          :metrics      draw-metrics-panel!}
+                         note-renderers)]
+    (imw/run-frame! renderers)
+    ;; Complete pending layout rebuild once deferred panel destroys finish
+    (when-let [pending (:pending-layout @app-state)]
+      (when (zero? (imw/live-window-count))
+        (swap! app-state state/clear-pending-layout)
+        (build-layout-panels! pending)))))

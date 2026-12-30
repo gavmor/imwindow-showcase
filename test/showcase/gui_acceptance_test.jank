@@ -1,0 +1,92 @@
+(ns showcase.gui-acceptance-test
+  "Headless GUI acceptance test (kit.test-driver, null backend):
+   verifies initial Studio docked layout, tab switching by ImWindow tab title,
+   tab geometry preset switching, layout preset teardown+rebuild, dynamic Note
+   tab creation, and Interactive Canvas drag strokes inside a docked ImwWindow."
+  (:include "cstdlib")
+  (:require [clojure.string :as str]
+            [kit.test-driver :as td]))
+
+(defn- getenv-str [k]
+  (let [p (cpp/std.getenv (str k))]
+    (when-not (nil? p)
+      (let [s (str p)]
+        (when-not (= "" s) s)))))
+
+(defn- check! [res ctx]
+  (if (= :ok (first res))
+    (second res)
+    (throw (ex-info (str ctx ": " (pr-str (second res)))
+                    {:result res}))))
+
+(defn- labels []
+  (mapv :label (check! (td/visible-widgets) "visible-widgets")))
+
+(defn- assert-label! [substr]
+  (let [ls (labels)]
+    (when-not (some #(str/includes? % substr) ls)
+      (throw (ex-info (str "label not visible: " substr
+                           " visible: " (pr-str ls)) {})))
+    (println "  ok label:" substr)))
+
+(defn- click! [label]
+  (check! (td/click! label) (str "click " label))
+  (check! (td/step! 6) (str "settle after " label))
+  (println "  ok click:" label))
+
+(defn -main [& _args]
+  (let [bin (or (getenv-str "SHOWCASE_BIN")
+                "./target/imwindow-showcase.com")]
+    (println "GUI acceptance against" bin)
+    (check! (td/connect-process! {:binary bin :backend :null})
+            "connect-process!")
+    (try
+      ;; Settle initial Studio layout (Outliner, Overview, Inspector, Event Console)
+      (check! (td/step! 4) "settle initial layout")
+      (assert-label! "ImWindow Workspace Showcase")
+      (assert-label! "Layout: Studio")
+      (assert-label! "Workspace Panels")
+      (assert-label! "Live ImwWindow Rect")
+      (assert-label! "Open panels: 7")
+      (assert-label! "Tabs: chrome")
+
+      ;; Click the ImWindow tab titled "Tab & Style Editor" directly!
+      (click! "Tab & Style Editor")
+      (assert-label! "ImWindow::Config Live Editor")
+
+      ;; Switch tab style preset to Square and verify status bar reflects it
+      (click! "Tab: Square")
+      (assert-label! "Tabs: square")
+
+      ;; Switch theme from Light Paper -> Warm Slate
+      (click! "Theme: Light Paper")
+      (assert-label! "Theme: Warm Slate")
+
+      ;; Spawn a dynamic closable Note tab
+      (click! "+ New Note")
+      (assert-label! "Note #1 (Dynamic ImwWindow Tab)")
+      (assert-label! "Open panels: 8")
+
+      ;; Switch to Focus Dual layout preset (Canvas + Tab & Style Editor side-by-side)
+      (click! "Layout: Focus Dual")
+      (assert-label! "Layout: Focus Dual")
+      (assert-label! "ImWindow::Config Live Editor")
+      (assert-label! "Strokes: 0")
+
+      ;; Draw a stroke on the Interactive Canvas inside the docked ImwWindow pane
+      (check! (td/drag! "Sketch Canvas" 80.0 30.0) "drag Sketch Canvas")
+      (check! (td/step! 6) "settle after canvas drag")
+      (assert-label! "Strokes: 1")
+      (click! "Clear Canvas")
+      (assert-label! "Strokes: 0")
+
+      ;; Switch to 4-Pane Mosaic layout and verify all 4 panes render simultaneously
+      (click! "Layout: 4-Pane Mosaic")
+      (assert-label! "ImWindow Workspace Showcase")
+      (assert-label! "ImWindow::Config Live Editor")
+      (assert-label! "Live ImwWindow Rect")
+      (assert-label! "Clear Log")
+
+      (println "GUI acceptance PASSED!")
+      (finally
+        (td/disconnect-process!)))))

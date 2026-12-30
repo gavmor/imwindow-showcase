@@ -1,0 +1,283 @@
+(ns showcase.state
+  "Pure functional core for the ImWindow Showcase workspace app.
+   Zero C++ or ImGui calls: 100% host-testable."
+  (:require [clojure.string :as str]
+            [kit.imwindow-logic :as imw-logic]))
+
+;; ---------- Theme palettes ----------
+
+(def themes
+  {:light {:id :light
+           :label "Light Paper"
+           :dark? false
+           ;; bg, surface, accent, text
+           :bg [0.95 0.95 0.96]
+           :surface [0.99 0.99 1.00]
+           :accent [0.16 0.46 0.78]
+           :text [0.12 0.13 0.16]
+           :tab-colors {:active [0.99 0.99 1.00 1.0]
+                        :normal [0.87 0.88 0.91 1.0]
+                        :border [0.72 0.74 0.78 1.0]}}
+   :slate {:id :slate
+           :label "Warm Slate"
+           :dark? true
+           :bg [0.15 0.17 0.20]
+           :surface [0.20 0.22 0.26]
+           :accent [0.28 0.64 0.92]
+           :text [0.92 0.94 0.96]
+           :tab-colors {:active [0.22 0.25 0.30 1.0]
+                        :normal [0.13 0.15 0.18 1.0]
+                        :border [0.34 0.38 0.44 1.0]}}
+   :dark  {:id :dark
+           :label "Dark Obsidian"
+           :dark? true
+           :bg [0.09 0.09 0.11]
+           :surface [0.15 0.16 0.18]
+           :accent [0.88 0.52 0.16]
+           :text [0.91 0.91 0.93]
+           :tab-colors {:active [0.18 0.19 0.22 1.0]
+                        :normal [0.11 0.11 0.13 1.0]
+                        :border [0.30 0.31 0.35 1.0]}}})
+
+(def theme-order [:light :slate :dark])
+
+;; ---------- Built-in panel catalog ----------
+
+(def builtin-panels
+  [{:key :overview     :title "Overview"           :closable? false :role "Workspace guide & quick actions"}
+   {:key :style-editor :title "Tab & Style Editor" :closable? true  :role "Live ImWindow::Config & tab curve controls"}
+   {:key :canvas       :title "Interactive Canvas" :closable? true  :role "Dockable scratchpad with Kit 0.5.5 pointer & color API"}
+   {:key :outliner     :title "Outliner"           :closable? true  :role "Panel hierarchy, focus & dock-direction actions"}
+   {:key :inspector    :title "Inspector"          :closable? true  :role "Live rect, focus, closable & title inspector"}
+   {:key :console      :title "Event Console"      :closable? true  :role "Timestamped workspace & dock activity log"}
+   {:key :metrics      :title "Layout Metrics"     :closable? true  :role "Live geometry table & ImWindow config snapshot"}])
+
+(def builtin-panel-map
+  (into {} (map (juxt :key identity)) builtin-panels))
+
+;; ---------- Declarative ImWindow layout presets ----------
+
+(def layout-presets
+  {:studio
+   {:id :studio
+    :label "Studio"
+    :summary "Outliner left, tabbed Overview/Style/Canvas center, Inspector right, Console/Metrics bottom."
+    :panels [{:key :overview     :title "Overview"           :dock :center :ratio 0.50 :closable? false :focus? true}
+             {:key :style-editor :title "Tab & Style Editor" :dock-with :overview :dock :center :ratio 0.50 :closable? true :focus? false}
+             {:key :canvas       :title "Interactive Canvas" :dock-with :overview :dock :center :ratio 0.50 :closable? true :focus? false}
+             {:key :outliner     :title "Outliner"           :dock-with :overview :dock :left   :ratio 0.21 :closable? true :focus? true}
+             {:key :inspector    :title "Inspector"          :dock-with :overview :dock :right  :ratio 0.28 :closable? true :focus? true}
+             {:key :console      :title "Event Console"      :dock-with :overview :dock :bottom :ratio 0.27 :closable? true :focus? true}
+             {:key :metrics      :title "Layout Metrics"     :dock-with :console  :dock :center :ratio 0.50 :closable? true :focus? false}]}
+
+   :ide
+   {:id :ide
+    :label "IDE Split"
+    :summary "Left Outliner, top-center Style Editor & Overview tabs, bottom Console, right Inspector."
+    :panels [{:key :style-editor :title "Tab & Style Editor" :dock :center :ratio 0.50 :closable? true :focus? true}
+             {:key :overview     :title "Overview"           :dock-with :style-editor :dock :center :ratio 0.50 :closable? false :focus? false}
+             {:key :outliner     :title "Outliner"           :dock-with :style-editor :dock :left   :ratio 0.20 :closable? true :focus? true}
+             {:key :console      :title "Event Console"      :dock-with :style-editor :dock :bottom :ratio 0.30 :closable? true :focus? true}
+             {:key :inspector    :title "Inspector"          :dock-with :style-editor :dock :right  :ratio 0.26 :closable? true :focus? true}]}
+
+   :focus
+   {:id :focus
+    :label "Focus Dual"
+    :summary "Side-by-side 50/50 split of Interactive Canvas and Tab & Style Editor."
+    :panels [{:key :canvas       :title "Interactive Canvas" :dock :center :ratio 0.50 :closable? true :focus? true}
+             {:key :style-editor :title "Tab & Style Editor" :dock-with :canvas :dock :right :ratio 0.45 :closable? true :focus? true}]}
+
+   :mosaic
+   {:id :mosaic
+    :label "4-Pane Mosaic"
+    :summary "2x2 quad split showing Overview, Tab & Style Editor, Inspector, and Event Console simultaneously."
+    :panels [{:key :overview     :title "Overview"           :dock :center :ratio 0.50 :closable? false :focus? true}
+             {:key :style-editor :title "Tab & Style Editor" :dock-with :overview     :dock :right  :ratio 0.50 :closable? true :focus? true}
+             {:key :console      :title "Event Console"      :dock-with :overview     :dock :bottom :ratio 0.45 :closable? true :focus? true}
+             {:key :inspector    :title "Inspector"          :dock-with :style-editor :dock :bottom :ratio 0.45 :closable? true :focus? true}]}})
+
+(def layout-order [:studio :ide :focus :mosaic])
+(def tab-preset-order [:default :chrome :square])
+
+;; ---------- Pure state transitions ----------
+
+(defn log-event
+  "Append a bounded event entry (max 120 entries) to :events."
+  [state msg]
+  (let [n (inc (:event-seq state 0))
+        entry {:seq n :msg (str msg)}
+        evs (conj (:events state []) entry)
+        trimmed (if (> (count evs) 120)
+                  (subvec evs (- (count evs) 120))
+                  evs)]
+    (-> state
+        (assoc :event-seq n
+               :last-action (str msg)
+               :events trimmed))))
+
+(defn clear-log [state]
+  (-> state
+      (assoc :events []
+             :last-action "Cleared console log")))
+
+(defn initial-state []
+  (let [base-theme (:light themes)
+        base-cfg   (-> (imw-logic/apply-preset-to-config imw-logic/default-config :chrome)
+                       (assoc :tab-color-mode :custom
+                              :show-tab-border? true
+                              :visible-dragger? true
+                              :separator-size 6
+                              :tab-colors (:tab-colors base-theme)))]
+    (log-event
+      {:layout-id :studio
+       :pending-layout nil
+       :theme-id :light
+       :tab-preset :chrome
+       :config base-cfg
+       :left-toolbar? true
+       :selected-panel :overview
+       :panel-titles (into {} (map (juxt :key :title)) builtin-panels)
+       :panel-closable (into {} (map (juxt :key :closable?)) builtin-panels)
+       :panel-filling (into {} (map (fn [{:keys [key]}] [key false])) builtin-panels)
+       :notes {}
+       :note-order []
+       :next-note-id 1
+       :canvas {:brush-rgb 0x2975C7
+                :brush-size 4.0
+                :strokes []
+                :active-stroke nil}
+       :console-filter ""
+       :event-seq 0
+       :last-action "Ready"
+       :events []}
+      "Workspace initialized (Studio layout, Chrome tabs, Light Paper theme)")))
+
+(defn select-layout [state layout-id]
+  (if (contains? layout-presets layout-id)
+    (-> state
+        (assoc :layout-id layout-id
+               :pending-layout layout-id)
+        (log-event (str "Switched layout -> " (get-in layout-presets [layout-id :label]))))
+    state))
+
+(defn clear-pending-layout [state]
+  (assoc state :pending-layout nil))
+
+(defn select-tab-preset [state preset-kw]
+  (if (contains? imw-logic/tab-presets preset-kw)
+    (let [cfg' (imw-logic/apply-preset-to-config (:config state) preset-kw)]
+      (-> state
+          (assoc :tab-preset preset-kw
+                 :config cfg')
+          (log-event (str "Applied tab style -> " (name preset-kw)))))
+    state))
+
+(defn select-theme [state theme-id]
+  (if-let [t (get themes theme-id)]
+    (-> state
+        (assoc :theme-id theme-id)
+        (assoc-in [:config :tab-colors] (:tab-colors t))
+        (log-event (str "Switched theme -> " (:label t))))
+    state))
+
+(defn update-config [state patch]
+  (let [cfg' (imw-logic/normalize-config (merge (:config state) patch))]
+    (assoc state :config cfg')))
+
+(defn toggle-draggers [state]
+  (let [v (not (get-in state [:config :visible-dragger?]))]
+    (-> state
+        (assoc-in [:config :visible-dragger?] v)
+        (log-event (str "Split draggers -> " (if v "visible" "hidden"))))))
+
+(defn toggle-left-toolbar [state]
+  (let [v (not (:left-toolbar? state))]
+    (-> state
+        (assoc :left-toolbar? v)
+        (log-event (str "Left toolbar -> " (if v "shown" "hidden"))))))
+
+(defn select-panel [state k]
+  (assoc state :selected-panel k))
+
+(defn panel-title [state k]
+  (or (get-in state [:panel-titles k])
+      (get-in builtin-panel-map [k :title])
+      (name k)))
+
+(defn rename-panel [state k new-title]
+  (let [t (str/trim (str new-title))]
+    (if (str/blank? t)
+      state
+      (-> state
+          (assoc-in [:panel-titles k] t)
+          (log-event (str "Renamed panel " (name k) " -> \"" t "\""))))))
+
+(defn spawn-note
+  "Allocate a new dynamic note panel key (:note-1, :note-2, ...).
+   Returns [next-state note-key note-title]."
+  [state]
+  (let [n     (:next-note-id state 1)
+        k     (keyword (str "note-" n))
+        title (str "Note #" n)
+        body  (str "Dynamic closable ImwWindow tab #" n ".\n"
+                   "Drag this tab onto any edge to split, or right-click to dock/close.")
+        s'    (-> state
+                  (assoc :next-note-id (inc n))
+                  (assoc-in [:notes k] {:title title :body body})
+                  (update :note-order conj k)
+                  (assoc-in [:panel-titles k] title)
+                  (assoc-in [:panel-closable k] true)
+                  (assoc-in [:panel-filling k] false)
+                  (assoc :selected-panel k)
+                  (log-event (str "Opened dynamic tab " title)))]
+    [s' k title]))
+
+(defn update-note-body [state k body]
+  (if (contains? (:notes state) k)
+    (assoc-in state [:notes k :body] (str body))
+    state))
+
+(defn begin-canvas-stroke [state x y]
+  (assoc-in state [:canvas :active-stroke]
+            {:rgb (get-in state [:canvas :brush-rgb] 0x2975C7)
+             :size (get-in state [:canvas :brush-size] 4.0)
+             :points [[(double x) (double y)]]}))
+
+(defn append-canvas-point [state x y]
+  (if-let [st (get-in state [:canvas :active-stroke])]
+    (let [pts (:points st)
+          [lx ly] (peek pts)
+          dx (- (double x) lx)
+          dy (- (double y) ly)]
+      (if (>= (+ (* dx dx) (* dy dy)) 4.0)
+        (assoc-in state [:canvas :active-stroke :points] (conj pts [(double x) (double y)]))
+        state))
+    state))
+
+(defn commit-canvas-stroke [state]
+  (if-let [st (get-in state [:canvas :active-stroke])]
+    (-> state
+        (update-in [:canvas :strokes] conj st)
+        (assoc-in [:canvas :active-stroke] nil)
+        (log-event (str "Canvas stroke #" (inc (count (get-in state [:canvas :strokes])))
+                        " (" (count (:points st)) " pts)")))
+    state))
+
+(defn clear-canvas [state]
+  (-> state
+      (assoc-in [:canvas :strokes] [])
+      (assoc-in [:canvas :active-stroke] nil)
+      (log-event "Cleared interactive canvas")))
+
+(defn packed-rgb->floats [packed]
+  (let [p (int (or packed 0))
+        r (/ (double (bit-and (bit-shift-right p 16) 0xFF)) 255.0)
+        g (/ (double (bit-and (bit-shift-right p 8) 0xFF)) 255.0)
+        b (/ (double (bit-and p 0xFF)) 255.0)]
+    [r g b]))
+
+(defn validate-all-presets []
+  (into {}
+        (map (fn [[k {:keys [panels]}]]
+               [k (imw-logic/validate-layout-spec panels)]))
+        layout-presets))

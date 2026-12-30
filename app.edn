@@ -1,0 +1,12 @@
+{:app/name "imwindow-showcase"
+ :kit/version "0.5.6"
+ :binaries
+ [{:name "imwindow-showcase-cli"
+   :kind :console
+   :entry showcase.cli}
+  {:name "imwindow-showcase"
+   :kind :gui
+   :entry showcase.studio
+   :capabilities #{:ui/core :ui/imwindow :ui/test-driver}}]
+ :source-paths ["src"]
+ :resource-paths ["resources"]}
