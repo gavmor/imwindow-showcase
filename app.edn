@@ -1,5 +1,5 @@
 {:app/name "imwindow-showcase"
- :kit/version "0.5.6"
+ :kit/version "0.6.1"
  :binaries
  [{:name "imwindow-showcase-cli"
    :kind :console

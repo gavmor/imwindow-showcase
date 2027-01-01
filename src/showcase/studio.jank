@@ -254,7 +254,7 @@
         t (get state/themes (:theme-id s) (:light state/themes))
         [tr tg tb] (:text t)]
     (g/text! "ImWindow Workspace Showcase" (accent-rgb))
-    (g/muted! "Built on cljn-cosmo Kit 0.5.6 + forked gavmor/ImWindow over Dear ImGui 1.91.5")
+    (g/muted! "Built on cljn-cosmo + forked gavmor/ImWindow over Dear ImGui 1.91.5")
     (g/separator!)
     (raw-text-wrapped tr tg tb
                       (str "Every pane is a live ImWindow::ImwWindow docked inside a single "
